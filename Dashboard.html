@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>GarageOS — Smart Control</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Firebase SDK -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getDatabase, ref, onValue, set } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+    // ─── 🔧 YOUR FIREBASE CONFIG — REPLACE THESE VALUES ──────────────────────
+    const firebaseConfig = {
+      apiKey:            "YOUR_API_KEY",
+      authDomain:        "YOUR_PROJECT_ID.firebaseapp.com",
+      databaseURL:       "https://YOUR_PROJECT_ID-default-rtdb.firebaseio.com",
+      projectId:         "YOUR_PROJECT_ID",
+      storageBucket:     "YOUR_PROJECT_ID.appspot.com",
+      messagingSenderId: "YOUR_SENDER_ID",
+      appId:             "YOUR_APP_ID"
+    };
+    // ─────────────────────────────────────────────────────────────────────────
+
+    const app = initializeApp(firebaseConfig);
+    const db  = getDatabase(app);
+
+    // ─── Firebase paths written by ESP8266 ───────────────────────────────────
+    //   garage/LDR1_outside_value  → 0-1023  (analog, car < 100)
+    //   garage/LDR2_inside_value   → 0 or 1  (digital)
+    //   garage/car_outside         → bool
+    //   garage/car_inside          → bool
+    //   garage/door_status         → "open" | "closed"
+    //   garage/auto_active         → bool
+    //   garage/system_state        → "WAITING_OUTSIDE"|"DOOR_OPEN_AUTO"|"DOOR_OPEN_MANUAL"|"CAR_PARKED"
+    //   garage/last_updated        → "HH:MM"
+    //   garage/command             → "open" | "close" | "none"  ← dashboard writes this
+    // ─────────────────────────────────────────────────────────────────────────
+
+    const garageRef = ref(db, "garage");
+
+    onValue(garageRef, (snapshot) => {
+      const data = snapshot.val() || {};
+      updateUI(data);
+    });
+
+    function sendCommand(cmd) {
+      set(ref(db, "garage/command"), cmd)
+        .then(() => flashFeedback(cmd))
+        .catch(err => showError(err.message));
+    }
+    window.sendCommand = sendCommand;
+
+    // ─────────────────────────────────────────────────────────────────────────
+    function updateUI(d) {
+      const doorStatus  = d.door_status   || "closed";
+      const sysState    = d.system_state  || "WAITING_OUTSIDE";
+      const autoActive  = d.auto_active   ?? true;
+      const carOutside  = d.car_outside   ?? false;
+      const carInside   = d.car_inside    ?? false;
+      const ldr1        = d.LDR1_outside_value ?? "--";
+      const ldr2        = d.LDR2_inside_value  ?? "--";
+      const lastUpdated = d.last_updated  || "--:--";
+
+      // ── Door status badge + animation ──
+      const badge   = document.getElementById("status-badge");
+      const gateAni = document.getElementById("gate-animation");
+      if (doorStatus === "open") {
+        badge.textContent = "OPEN";
+        badge.className   = "status-badge open";
+        gateAni.classList.add("gate-open");
+        gateAni.classList.remove("gate-closed");
+      } else {
+        badge.textContent = "CLOSED";
+        badge.className   = "status-badge closed";
+        gateAni.classList.remove("gate-open");
+        gateAni.classList.add("gate-closed");
+      }
+
+      // ── State pill ──
+      const statePill = document.getElementById("mode-pill");
+      const stateMap  = {
+        WAITING_OUTSIDE:  { label: "👀 Watching Outside", cls: "day"   },
+        DOOR_OPEN_AUTO:   { label: "🚗 Auto — Door Open",  cls: "day"   },
+        DOOR_OPEN_MANUAL: { label: "🖐 Manual — Door Open", cls: "night" },
+        CAR_PARKED:       { label: "🅿️ Car Parked",         cls: "night" },
+      };
+      const sm = stateMap[sysState] || { label: sysState, cls: "day" };
+      statePill.textContent = sm.label;
+      statePill.className   = `mode-pill ${sm.cls}`;
+
+      // ── Auto mode indicator ──
+      const autoEl = document.getElementById("auto-badge");
+      autoEl.textContent = autoActive ? "AUTO ON" : "AUTO OFF";
+      autoEl.className   = autoActive ? "auto-badge on" : "auto-badge off";
+
+      // ── Car outside ──
+      const outDot  = document.getElementById("car-out-dot");
+      const outText = document.getElementById("car-out-text");
+      outDot.className    = carOutside ? "sensor-dot active"   : "sensor-dot inactive";
+      outText.textContent = carOutside ? "Car Outside"         : "Clear Outside";
+
+      // ── Car inside ──
+      const inDot   = document.getElementById("car-in-dot");
+      const inText  = document.getElementById("car-in-text");
+      inDot.className    = carInside ? "sensor-dot active"  : "sensor-dot inactive";
+      inText.textContent = carInside ? "Car Inside"         : "Empty Inside";
+
+      // ── LDR1 gauge (analog 0-1023, car < 100) ──
+      setGauge("ldr1-bar", "ldr1-val", ldr1, 1023);
+      document.getElementById("ldr1-status").textContent =
+        (ldr1 !== "--" && ldr1 < 100) ? "Car Detected!" : "Beam Clear";
+
+      // ── LDR2 digital (0 or 1) ──
+      const ldr2El = document.getElementById("ldr2-val");
+      const ldr2St = document.getElementById("ldr2-status");
+      ldr2El.textContent = ldr2 !== "--" ? (ldr2 == 1 ? "HIGH" : "LOW") : "--";
+      ldr2St.textContent = ldr2 == 1 ? "Car Inside" : "No Car";
+      document.getElementById("ldr2-bar").style.width = ldr2 == 1 ? "100%" : "5%";
+
+      // ── Last updated (from ESP8266 NTP) ──
+      document.getElementById("last-update").textContent = "ESP time: " + lastUpdated;
+    }
+
+    function setGauge(barId, valId, value, max) {
+      const pct = value !== "--" ? Math.round((value / max) * 100) : 0;
+      document.getElementById(barId).style.width = pct + "%";
+      document.getElementById(valId).textContent = value !== "--" ? value : "--";
+    }
+
+    function flashFeedback(cmd) {
+      const fb = document.getElementById("feedback");
+      fb.textContent = cmd === "open" ? "✅ Open command sent" : "✅ Close command sent";
+      fb.style.opacity = "1";
+      setTimeout(() => fb.style.opacity = "0", 3000);
+    }
+
+    function showError(msg) {
+      const fb = document.getElementById("feedback");
+      fb.textContent = "❌ Firebase error: " + msg;
+      fb.style.opacity = "1";
+      setTimeout(() => fb.style.opacity = "0", 4000);
+    }
+  </script>
+
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=DM+Mono:wght@400;500&display=swap');
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    /* ── LIGHT MODE (default) ── */
+    :root {
+      --bg:       #f0f4f8;
+      --surface:  #ffffff;
+      --border:   #dce3ed;
+      --accent:   #0077cc;
+      --green:    #00a86b;
+      --red:      #e03050;
+      --amber:    #d47c00;
+      --muted:    #8a97b0;
+      --text:     #1a2236;
+      --text2:    #4a5570;
+      --gate-bg:  #e8eef5;
+      --gate-s1:  #c8d4e0;
+      --gate-s2:  #dce8f0;
+      --info-bg:  #f5f8fc;
+    }
+
+    /* ── DARK MODE ── */
+    :root.dark {
+      --bg:       #0a0c10;
+      --surface:  #111318;
+      --border:   #1e2230;
+      --accent:   #00e5ff;
+      --green:    #00ff8c;
+      --red:      #ff3d5a;
+      --amber:    #ffb020;
+      --muted:    #4a5270;
+      --text:     #e8ecf4;
+      --text2:    #8892aa;
+      --gate-bg:  #0d1020;
+      --gate-s1:  #1e2230;
+      --gate-s2:  #171d2e;
+      --info-bg:  rgba(255,255,255,0.02);
+    }
+
+    /* smooth transition on theme switch */
+    body, .card, .info-item, .gate-animation, .gate-panel,
+    .status-badge, .mode-pill, .btn, .ldr-status-tag, .config-notice {
+      transition: background 0.3s ease, color 0.3s ease,
+                  border-color 0.3s ease, box-shadow 0.3s ease;
+    }
+
+    /* ── Theme toggle button ── */
+    .theme-toggle {
+      width: 38px; height: 38px; border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 17px;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.06);
+      flex-shrink: 0;
+    }
+    .theme-toggle:hover { border-color: var(--accent); }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Syne', sans-serif;
+      min-height: 100vh;
+      padding: 24px 16px 40px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* subtle grid texture */
+    body::before {
+      content: "";
+      position: fixed; inset: 0;
+      background-image:
+        linear-gradient(var(--border) 1px, transparent 1px),
+        linear-gradient(90deg, var(--border) 1px, transparent 1px);
+      background-size: 40px 40px;
+      opacity: 0.25;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .page { position: relative; z-index: 1; width: 100%; max-width: 420px; }
+
+    /* ── Header ── */
+    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 36px; }
+    .logo { display: flex; align-items: center; gap: 10px; }
+    .logo-icon {
+      width: 40px; height: 40px; border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), #0066ff);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 20px; box-shadow: 0 0 20px rgba(0,229,255,0.3);
+    }
+    .logo-text { font-size: 22px; font-weight: 800; letter-spacing: -0.5px; }
+    .logo-text span { color: var(--accent); }
+    #last-update { font-family: 'DM Mono', monospace; font-size: 11px; color: var(--muted); }
+
+    /* ── Cards ── */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      position: relative;
+      overflow: hidden;
+    }
+    .card::before {
+      content: "";
+      position: absolute; top: 0; left: 0; right: 0; height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(0,119,204,0.15), transparent);
+    }
+    .card-label {
+      font-size: 10px; font-weight: 700; letter-spacing: 2px;
+      text-transform: uppercase; color: var(--muted); margin-bottom: 12px;
+    }
+
+    /* ── Gate hero card ── */
+    .gate-hero {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 24px;
+      align-items: center;
+      margin-bottom: 20px;
+    }
+
+    .gate-animation {
+      width: 120px; height: 90px;
+      border: 2px solid var(--border);
+      border-radius: 12px;
+      position: relative;
+      overflow: hidden;
+      background: var(--gate-bg);
+      flex-shrink: 0;
+    }
+    .gate-panel {
+      position: absolute; left: 0; right: 0;
+      bottom: 0; top: 0;
+      background: repeating-linear-gradient(
+        0deg,
+        var(--gate-s1) 0px, var(--gate-s1) 6px,
+        var(--gate-s2) 6px, var(--gate-s2) 18px
+      );
+      transition: transform 0.6s cubic-bezier(0.4,0,0.2,1);
+      transform-origin: top center;
+      border-radius: 4px;
+    }
+    .gate-animation.gate-open .gate-panel  { transform: scaleY(0.05); }
+    .gate-animation.gate-closed .gate-panel { transform: scaleY(1); }
+
+    /* ── Status badge ── */
+    .status-badge {
+      display: inline-block;
+      font-family: 'DM Mono', monospace;
+      font-size: 13px; font-weight: 500;
+      padding: 4px 14px; border-radius: 99px;
+      letter-spacing: 1px;
+      margin-bottom: 8px;
+    }
+    .status-badge.open   { background: rgba(0,255,140,0.12); color: var(--green); border: 1px solid rgba(0,255,140,0.3); }
+    .status-badge.closed { background: rgba(255,61,90,0.12);  color: var(--red);   border: 1px solid rgba(255,61,90,0.3); }
+    .status-badge.idle   { background: rgba(74,82,112,0.2);   color: var(--muted); border: 1px solid var(--border); }
+
+    .gate-title { font-size: 28px; font-weight: 800; letter-spacing: -1px; margin-bottom: 4px; }
+
+    /* ── Mode pill ── */
+    .mode-pill {
+      font-size: 11px; font-weight: 700; letter-spacing: 1px;
+      padding: 3px 12px; border-radius: 99px; display: inline-block;
+    }
+    .mode-pill.day   { background: rgba(255,176,32,0.15);  color: var(--amber); border: 1px solid rgba(255,176,32,0.3); }
+    .mode-pill.night { background: rgba(0,229,255,0.1);    color: var(--accent); border: 1px solid rgba(0,229,255,0.25); }
+
+    /* ── Control buttons ── */
+    .btn-row { display: flex; gap: 12px; margin-top: 20px; }
+    .btn {
+      flex: 1; padding: 14px; border-radius: 12px;
+      font-family: 'Syne', sans-serif; font-size: 15px; font-weight: 700;
+      letter-spacing: 0.5px; cursor: pointer; border: none;
+      transition: all 0.15s ease;
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+    }
+    .btn-open {
+      background: linear-gradient(135deg, rgba(0,255,140,0.2), rgba(0,255,140,0.05));
+      color: var(--green); border: 1px solid rgba(0,255,140,0.4);
+      box-shadow: 0 0 20px rgba(0,255,140,0.1);
+    }
+    .btn-open:hover  { background: rgba(0,255,140,0.25); transform: translateY(-1px); box-shadow: 0 4px 20px rgba(0,255,140,0.2); }
+    .btn-close {
+      background: linear-gradient(135deg, rgba(255,61,90,0.2), rgba(255,61,90,0.05));
+      color: var(--red); border: 1px solid rgba(255,61,90,0.4);
+      box-shadow: 0 0 20px rgba(255,61,90,0.1);
+    }
+    .btn-close:hover { background: rgba(255,61,90,0.25); transform: translateY(-1px); box-shadow: 0 4px 20px rgba(255,61,90,0.2); }
+    .btn:active      { transform: scale(0.97); }
+
+    /* ── Feedback bar ── */
+    #feedback {
+      font-family: 'DM Mono', monospace; font-size: 12px;
+      text-align: center; padding: 8px;
+      color: var(--green); opacity: 0;
+      transition: opacity 0.3s ease;
+      margin-top: 8px; min-height: 28px;
+    }
+
+    /* ── Sensor dot ── */
+    .sensor-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      display: inline-block; margin-right: 8px;
+      animation: pulse 2s infinite;
+    }
+    .sensor-dot.active   { background: var(--green); box-shadow: 0 0 6px var(--green); }
+    .sensor-dot.inactive { background: var(--muted); animation: none; }
+    @keyframes pulse {
+      0%,100% { opacity: 1; } 50% { opacity: 0.4; }
+    }
+
+    /* ── LDR gauge ── */
+    .gauge-track {
+      height: 6px; background: var(--border); border-radius: 99px; overflow: hidden; margin: 8px 0 4px;
+    }
+    .gauge-fill {
+      height: 100%; background: linear-gradient(90deg, var(--accent), var(--green));
+      border-radius: 99px; transition: width 0.5s ease;
+    }
+    .gauge-labels {
+      display: flex; justify-content: space-between;
+      font-family: 'DM Mono', monospace; font-size: 11px; color: var(--muted);
+    }
+    .ldr-status-tag {
+      font-size: 10px; font-weight: 700; letter-spacing: 1px;
+      text-transform: uppercase; padding: 2px 8px;
+      background: rgba(0,119,204,0.08); color: var(--accent);
+      border-radius: 4px; border: 1px solid rgba(0,119,204,0.2);
+    }
+
+    /* ── Info row ── */
+    .info-row {
+      display: grid; grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .info-item { background: var(--info-bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .info-item .val { font-family: 'DM Mono', monospace; font-size: 22px; font-weight: 500; color: var(--accent); }
+    .info-item .lbl { font-size: 10px; color: var(--muted); letter-spacing: 1px; text-transform: uppercase; margin-top: 4px; }
+
+    /* ── Activity log ── */
+    .log-item {
+      display: flex; align-items: center; gap: 10px;
+      padding: 8px 0; border-bottom: 1px solid var(--border);
+      font-size: 13px; color: var(--text2);
+    }
+    .log-item:last-child { border-bottom: none; }
+    .log-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+    .log-time { font-family: 'DM Mono', monospace; font-size: 11px; color: var(--muted); margin-left: auto; }
+
+    /* ── Auto badge ── */
+    .auto-badge {
+      font-family: 'DM Mono', monospace;
+      font-size: 10px; font-weight: 700; letter-spacing: 1.5px;
+      padding: 3px 10px; border-radius: 99px; display: inline-block;
+      text-transform: uppercase;
+    }
+    .auto-badge.on  { background: rgba(0,168,107,0.12); color: var(--green); border: 1px solid rgba(0,168,107,0.3); }
+    .auto-badge.off { background: rgba(138,151,176,0.12); color: var(--muted); border: 1px solid rgba(138,151,176,0.3); }
+
+    /* ── Firebase config notice ── */
+    .config-notice {
+      background: rgba(212,124,0,0.07);
+      border: 1px solid rgba(212,124,0,0.3);
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 12px;
+      color: var(--amber);
+      margin-bottom: 20px;
+    }
+    .config-notice code {
+      font-family: 'DM Mono', monospace;
+      background: rgba(212,124,0,0.1);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    /* ── Responsive ── */
+    @media (max-width: 600px) {
+      .gate-hero { grid-template-columns: 1fr; }
+      .gate-animation { display: none; }
+      .info-row { grid-template-columns: 1fr 1fr; }
+    }
+  </style>
+</head>
+
+<body>
+<div class="page">
+
+  <!-- Header -->
+  <header>
+    <div class="logo">
+      <div class="logo-icon">🏠</div>
+      <div class="logo-text">Garage<span>OS</span></div>
+    </div>
+    <div style="display:flex; align-items:center; gap:10px">
+      <div id="last-update">Connecting…</div>
+      <button class="theme-toggle" id="theme-btn" onclick="toggleTheme()" title="Toggle dark/light mode">🌙</button>
+    </div>
+  </header>
+
+  <!-- Firebase config notice -->
+  <div class="config-notice">
+    ⚙️ <strong>Setup Required:</strong> Open this file and replace the Firebase config values inside <code>firebaseConfig</code> with your project credentials.
+    Also make sure your ESP32 writes to the same <code>garage/</code> path in Realtime Database.
+  </div>
+
+  <!-- Gate Status + Controls -->
+  <div class="card" style="margin-bottom:16px">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px">
+      <div class="card-label" style="margin-bottom:0">Gate Control</div>
+      <span id="auto-badge" class="auto-badge on">AUTO ON</span>
+    </div>
+
+    <div class="gate-hero">
+      <div>
+        <span id="status-badge" class="status-badge closed">CLOSED</span>
+        <div class="gate-title">Smart Gate</div>
+        <span id="mode-pill" class="mode-pill day">👀 Watching Outside</span>
+      </div>
+      <div id="gate-animation" class="gate-animation">
+        <div class="gate-panel"></div>
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn btn-open"  onclick="sendCommand('open')">
+        ▲ Open Gate
+      </button>
+      <button class="btn btn-close" onclick="sendCommand('close')">
+        ▼ Close Gate
+      </button>
+    </div>
+    <div id="feedback"></div>
+  </div>
+
+  <!-- Car Presence: Outside + Inside -->
+  <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:16px">
+
+    <div class="card">
+      <div class="card-label">LDR1 — Outside</div>
+      <div style="display:flex; align-items:center; margin-top:8px">
+        <span id="car-out-dot" class="sensor-dot inactive"></span>
+        <span id="car-out-text" style="font-size:14px; font-weight:700">Clear Outside</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">LDR2 — Inside</div>
+      <div style="display:flex; align-items:center; margin-top:8px">
+        <span id="car-in-dot" class="sensor-dot inactive"></span>
+        <span id="car-in-text" style="font-size:14px; font-weight:700">Empty Inside</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- LDR Raw Values -->
+  <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:16px">
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center">
+        <div class="card-label" style="margin-bottom:0">LDR1 Analog (0-1023)</div>
+        <span class="ldr-status-tag" id="ldr1-status">--</span>
+      </div>
+      <div class="gauge-track"><div class="gauge-fill" id="ldr1-bar" style="width:0%"></div></div>
+      <div class="gauge-labels">
+        <span>0</span>
+        <span id="ldr1-val" style="color:var(--text)">--</span>
+        <span>1023</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center">
+        <div class="card-label" style="margin-bottom:0">LDR2 Digital</div>
+        <span class="ldr-status-tag" id="ldr2-status">--</span>
+      </div>
+      <div class="gauge-track"><div class="gauge-fill" id="ldr2-bar" style="width:5%"></div></div>
+      <div class="gauge-labels">
+        <span>LOW</span>
+        <span id="ldr2-val" style="color:var(--text)">--</span>
+        <span>HIGH</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Activity Log (client-side, resets on refresh) -->
+  <div class="card">
+    <div class="card-label">Activity Log</div>
+    <div id="activity-log">
+      <div class="log-item">
+        <span class="log-dot" style="background:var(--muted)"></span>
+        <span>Waiting for data from Firebase…</span>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- Activity log logic (no Firebase needed) -->
+<script>
+  const logEl   = document.getElementById("activity-log");
+  const MAX_LOG = 12;
+  let   prevStatus  = null;
+  let   prevCarOut  = null;
+  let   prevCarIn   = null;
+  let   prevState   = null;
+
+  function appendLog(msg, color) {
+    const now  = new Date().toLocaleTimeString();
+    const item = document.createElement("div");
+    item.className = "log-item";
+    item.innerHTML = `<span class="log-dot" style="background:${color}"></span>
+                      <span>${msg}</span>
+                      <span class="log-time">${now}</span>`;
+    logEl.prepend(item);
+    while (logEl.children.length > MAX_LOG) logEl.removeChild(logEl.lastChild);
+  }
+
+  setInterval(() => {
+    const badge  = document.getElementById("status-badge");
+    const outTxt = document.getElementById("car-out-text");
+    const inTxt  = document.getElementById("car-in-text");
+    const pill   = document.getElementById("mode-pill");
+    if (!badge) return;
+
+    const s  = badge.textContent;
+    const co = outTxt?.textContent;
+    const ci = inTxt?.textContent;
+    const st = pill?.textContent;
+
+    if (s !== prevStatus) {
+      if (prevStatus !== null) {
+        const col = s === "OPEN" ? "var(--green)" : "var(--red)";
+        appendLog(`Door → <strong>${s}</strong>`, col);
+      }
+      prevStatus = s;
+    }
+    if (co !== prevCarOut) {
+      if (prevCarOut !== null)
+        appendLog(`Outside: <strong>${co}</strong>`, co.includes("Car") ? "var(--green)" : "var(--muted)");
+      prevCarOut = co;
+    }
+    if (ci !== prevCarIn) {
+      if (prevCarIn !== null)
+        appendLog(`Inside: <strong>${ci}</strong>`, ci.includes("Car") ? "var(--amber)" : "var(--muted)");
+      prevCarIn = ci;
+    }
+    if (st !== prevState) {
+      if (prevState !== null)
+        appendLog(`State → <strong>${st}</strong>`, "var(--accent)");
+      prevState = st;
+    }
+  }, 1000);
+</script>
+
+<script>
+  // ── Theme toggle ────────────────────────────────────────────────────────────
+  const root = document.documentElement;
+  const btn  = document.getElementById("theme-btn");
+
+  // Default: light. Apply saved preference.
+  if (localStorage.getItem("theme") === "dark") {
+    root.classList.add("dark");
+    btn.textContent = "☀️";
+  }
+
+  function toggleTheme() {
+    const isDark = root.classList.toggle("dark");
+    btn.textContent = isDark ? "☀️" : "🌙";
+    localStorage.setItem("theme", isDark ? "dark" : "light");
+  }
+</script>
+</body>
+</html>
